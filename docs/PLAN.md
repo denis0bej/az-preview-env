@@ -1,6 +1,8 @@
 # Build plan: Azure preview environments for pull requests
 
-Last updated: 2026-12-30. Status: planned, not built.
+Last updated: 2026-12-30. Status: the app runs locally and the preview code is written, but nothing has been deployed to Azure.
+
+**Automatic deployment stays off until the owner gives an explicit OK.** The steps to switch it on are in [GO-LIVE.md](GO-LIVE.md).
 
 ## 1. Goal
 
@@ -59,11 +61,14 @@ az-preview-env/                      platform
 │   ├── bootstrap/main.bicep         one-time: identity, credentials, role
 │   ├── modules/                     network, appservice, postgres, private-endpoint
 │   └── templates/                   stateless.bicep, webapp-db.bicep
-├── scripts/                         region-check.sh, ensure-rg.sh, janitor.sh, comment.sh
-└── docs/                            this plan, runbook, report evidence
+├── scripts/                         shell scripts used by the workflows, plus region-check.sh
+├── tests/                           script tests with stand-ins for az and gh
+├── examples/caller.yml              the file that switches previews on in an app repo
+└── docs/                            this plan, GO-LIVE.md, report evidence
 
 az-preview-demo-app/                 example app
-├── .github/workflows/preview.yml    short caller, about 20 lines
+├── .github/workflows/preview.yml    short caller, added only at go-live
+├── Dockerfile, compose.yaml         local run with a database
 ├── src/, test/, package.json, package-lock.json
 └── preview.config.json              { "template": "stateless" }
 ```
@@ -75,7 +80,7 @@ The reusable workflow runs in the app repo's context, so it must check out its o
 One workflow handles every PR event. It **reads the PR's current state from the GitHub API and makes Azure match it**, instead of trusting the event that started it.
 
 ```yaml
-# az-preview-demo-app/.github/workflows/preview.yml (sketch)
+# az-preview-demo-app/.github/workflows/preview.yml (shortened from examples/caller.yml)
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, closed]
@@ -101,22 +106,22 @@ jobs:
 
 ### Deploy steps
 
-1. **Check the cap.** Count groups tagged `managed-by=preview-env`, excluding this PR's. At 3 or more, stop and say so on the PR.
-2. **Check the group's state.** If it is `Deleting`, run `az group wait --deleted --timeout 1200`, then continue.
-3. **Handle a template change.** Switching from `webapp-db` to `stateless` deletes and recreates the group, because a normal Bicep deployment wouldn't remove the database.
+1. **Check the group's state.** If it is `Deleting`, run `az group wait --deleted --timeout 1200`, then continue.
+2. **Handle a template change.** Switching from `webapp-db` to `stateless` deletes and recreates the group, because a normal Bicep deployment wouldn't remove the database.
+3. **Check the cap** before creating a new group. Count the other groups tagged `managed-by=preview-env`. At 3 or more, stop and say so on the PR.
 4. **Create the group** `rg-demo-pr-<number>` with its tags.
 5. **Deploy the Bicep template.** Resource names use `uniqueString(resourceGroup().id)`.
 6. **Deploy the zip** with `az webapp deploy`.
-7. **Check `/healthz`** for up to 5 minutes. It must return the expected commit SHA, so an old version can't pass.
+7. **Check `/healthz`** for up to 5 minutes. It must return the expected commit SHA, which the build writes into the package, so an old version can't pass.
 8. **Update one PR comment**, found by a hidden marker: URL, template, commit, time, resource group. On failure it links to the run log.
 
-**Tags:** `managed-by=preview-env`, `repo`, `pr`, `template`, `created` (UTC).
+**Tags:** `managed-by=preview-env`, `repo`, `pr`, `template`, `deployed` (UTC time of the last deployment).
 
 **Template choice:** the `preview:db` or `preview:stateless` label wins, then `preview.config.json`, then `stateless`. If both labels are present, use `stateless`. The app's config can choose only a template. Region, sizes and the cap live in the platform repo, so a PR can't raise its own cost.
 
 ### Janitor
 
-Runs nightly in the platform repo and can be started by hand. It considers only groups tagged `managed-by=preview-env` and deletes one if its PR is closed or it is over 48 hours old. If the GitHub lookup fails, it applies only the age rule. It has a dry-run option and never selects by name pattern alone.
+Runs nightly in the platform repo and can be started by hand. It considers only groups tagged `managed-by=preview-env` and deletes one if its PR is closed or its last deployment was over 48 hours ago. A new push brings an expired preview back. If the GitHub lookup fails, it applies only the age rule. It has a dry-run option and never selects by name pattern alone.
 
 It also covers one known gap: GitHub doesn't run `pull_request` workflows while a PR has a merge conflict, so closing a conflicted PR won't trigger `destroy`. That preview lasts until the next nightly run.
 
@@ -183,11 +188,11 @@ A small guestbook that makes each preview easy to recognise in a demo.
 | `/healthz` | Returns 200 and the commit SHA. With a database, also runs `SELECT 1` |
 | `/debug/db` | Shows the IP the database name resolves to, as proof that it is private. No credentials |
 
-Without `DATABASE_URL` it runs in stateless mode. Tests use Node's built-in runner. User text is escaped and queries are parameterised, because previews are public.
+Without `DATABASE_URL` it runs in stateless mode. It runs locally with `npm start`, or with a database through `docker compose up`. Tests use Node's built-in runner. User text is escaped and queries are parameterised, because previews are public.
 
 ## 8. Build phases
 
-Each phase ends with something to demo. **Phases 0 to 3 make a complete project.**
+Each phase ends with something to demo. **Phases 0 to 3 make a complete project.** Ticked items are written and checked without Azure; a phase is done only when its Azure test passes.
 
 ### Phase 0: Check the subscription and set up sign-in
 
@@ -207,29 +212,29 @@ Each phase ends with something to demo. **Phases 0 to 3 make a complete project.
 
 ### Phase 1: Web app and stateless template
 
-- [ ] Build the example app and its tests.
-- [ ] Write the `network` and `appservice` modules and `stateless.bicep`.
+- [x] Build the example app and its tests.
+- [x] Write the `network` and `appservice` modules and `stateless.bicep`.
 - [ ] Deploy by hand, then delete.
 
 **Done when** the app answers over HTTPS, a second deployment succeeds unchanged, and `az group delete` leaves nothing behind.
 
 ### Phase 2: Automatic previews
 
-- [ ] Write the reusable workflow, the caller, `ensure-rg.sh` and the PR comment.
-- [ ] Add `validate.yml` to the platform repo.
+- [x] Write the reusable workflow, the caller, `ensure-rg.sh` and the PR comment.
+- [x] Add `validate.yml` to the platform repo.
 
 **Done when** tests 1 to 5 in section 10 pass.
 
 ### Phase 3: Private database
 
-- [ ] Write the `postgres` and `private-endpoint` modules and `webapp-db.bicep`.
-- [ ] Add label selection and template switching.
+- [x] Write the `postgres` and `private-endpoint` modules and `webapp-db.bicep`.
+- [x] Add label selection and template switching.
 
 **Done when** tests 6 to 9 pass. This is the riskiest phase, because private DNS mistakes appear only at runtime.
 
 ### Phase 4: Guardrails
 
-- [ ] Add the janitor, the cap and the wait for groups still being deleted.
+- [x] Add the janitor, the cap and the wait for groups still being deleted.
 
 **Done when** tests 10 to 13 pass.
 
@@ -289,10 +294,11 @@ Save a screenshot or log link for each in `docs/evidence/` for the report.
 
 ## 12. Needed from the owner
 
-1. **Allowed regions**, from the portal page in Phase 0.
-2. **Make `az-preview-demo-app` public**, or confirm GitHub Pro.
-3. **Run the one-time bootstrap** while signed in to Azure as the subscription owner.
-4. **The course deadline and report format**, if there are any.
+1. **Explicit OK to switch on automatic deployment.**
+2. **Allowed regions**, from the portal page in Phase 0.
+3. **Make `az-preview-demo-app` public**, or confirm GitHub Pro.
+4. **Run the one-time bootstrap** while signed in to Azure as the subscription owner.
+5. **The course deadline and report format**, if there are any.
 
 ## Sources
 
