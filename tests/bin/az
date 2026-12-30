@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for the Azure CLI. Logs each call and answers from environment variables.
+echo "az $*" >>"$CALLS"
+case "$1 $2" in
+  "group exists") echo "${FAKE_EXISTS:-false}" ;;
+  "group show")
+    if [[ "$*" == *--query* ]]; then jq -r '.tags["managed-by"] // ""' <<<"$FAKE_GROUP"; else echo "$FAKE_GROUP"; fi ;;
+  "group list")
+    if [[ "$*" == *--query* ]]; then echo "${FAKE_COUNT:-0}"; else echo "$FAKE_GROUPS"; fi ;;
+esac

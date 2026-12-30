@@ -1,0 +1,24 @@
+# Copy to .github/workflows/preview.yml in the app repo to switch previews on.
+name: Preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, closed]
+
+# Runs for one PR never overlap. If several wait, GitHub keeps only the newest,
+# which is enough because every run acts on the PR's current state.
+concurrency:
+  group: preview-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  preview:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: denis0bej/az-preview-env/.github/workflows/preview.yml@main
+    with:
+      app-name: demo

@@ -1,0 +1,203 @@
+# Reusable workflow. It runs only when an app repo calls it, and only if that
+# repo has the variable PREVIEWS_ENABLED set to true. See docs/GO-LIVE.md.
+name: Preview environment
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: Short name used in the resource group name
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  APP_NAME: ${{ inputs.app-name }}
+  REPO: ${{ github.repository }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+
+jobs:
+  decide:
+    if: vars.PREVIEWS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      sha: ${{ steps.decide.outputs.sha }}
+      template: ${{ steps.decide.outputs.template }}
+      rg: ${{ steps.name.outputs.rg }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - id: name
+        run: |
+          if [[ ! "$APP_NAME" =~ ^[a-z0-9-]{1,30}$ ]]; then
+            echo "::error::app-name may contain only a-z, 0-9 and -, up to 30 characters."
+            exit 1
+          fi
+          echo "rg=rg-$APP_NAME-pr-$PR_NUMBER" >>"$GITHUB_OUTPUT"
+      - id: decide
+        run: scripts/decide.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Runs the PR's own code, so it must never get Azure access.
+  build:
+    needs: decide
+    if: needs.decide.outputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ needs.decide.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - name: Package
+        run: |
+          npm prune --omit=dev
+          jq -n --arg commit "$SHA" '{commit: $commit}' >build-info.json
+          zip -qr "$RUNNER_TEMP/app.zip" . -x '.git/*' '.github/*' 'test/*'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: ${{ runner.temp }}/app.zip
+          retention-days: 1
+
+  deploy:
+    needs: [decide, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    environment:
+      name: preview
+      url: ${{ steps.infra.outputs.url }}
+    env:
+      RG: ${{ needs.decide.outputs.rg }}
+      SHA: ${{ needs.decide.outputs.sha }}
+      TEMPLATE: ${{ needs.decide.outputs.template }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: app
+          path: ${{ runner.temp }}
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Load settings
+        run: |
+          jq -r '"LOCATION=\(.location)", "MAX_PREVIEWS=\(.maxPreviews)", "MAX_AGE_HOURS=\(.maxAgeHours)"' \
+            infra/settings.json >>"$GITHUB_ENV"
+      - name: Create the resource group
+        id: group
+        run: scripts/ensure-rg.sh
+      - name: Deploy the template
+        id: infra
+        run: |
+          args=(prNumber="$PR_NUMBER")
+          if [[ "$TEMPLATE" == "webapp-db" ]]; then
+            password="Aa1$(openssl rand -hex 16)"
+            echo "::add-mask::$password"
+            args+=(databasePassword="$password")
+          fi
+          outputs=$(az deployment group create --name preview --resource-group "$RG" \
+            --template-file "infra/templates/$TEMPLATE.bicep" --parameters "${args[@]}" \
+            --query properties.outputs --output json)
+          jq -r '"url=\(.url.value)", "app=\(.appName.value)"' <<<"$outputs" >>"$GITHUB_OUTPUT"
+      - name: Deploy the app
+        env:
+          APP: ${{ steps.infra.outputs.app }}
+        run: |
+          az webapp deploy --resource-group "$RG" --name "$APP" --type zip \
+            --src-path "$RUNNER_TEMP/app.zip" --track-status false --output none
+      - name: Wait until healthy
+        env:
+          URL: ${{ steps.infra.outputs.url }}
+        run: scripts/wait-healthy.sh "$URL" "$SHA"
+      - name: Comment the URL
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.infra.outputs.url }}
+        run: |
+          scripts/comment.sh <<EOF
+          ### Preview is live: $URL
+
+          | | |
+          |---|---|
+          | Commit | $SHA |
+          | Template | \`$TEMPLATE\` |
+          | Resource group | \`$RG\` |
+          | Deployed | $(date -u '+%Y-%m-%d %H:%M UTC') |
+
+          It is deleted when this PR closes, or after $MAX_AGE_HOURS hours without a push.
+          EOF
+      - name: Comment the failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIMIT_REACHED: ${{ steps.group.outputs.limit_reached }}
+        run: |
+          if [[ "$LIMIT_REACHED" == "true" ]]; then
+            reason="All $MAX_PREVIEWS preview slots are in use. Close another PR, then push again."
+          else
+            reason="The preview for $SHA could not be deployed. See the [run log]($RUN_URL)."
+          fi
+          scripts/comment.sh <<<"### Preview failed
+
+          $reason"
+
+  destroy:
+    needs: decide
+    if: needs.decide.outputs.action == 'destroy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    environment: preview
+    env:
+      RG: ${{ needs.decide.outputs.rg }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Delete the resource group
+        run: scripts/destroy-rg.sh
+      - name: Update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/comment.sh --only-update <<<"### Preview deleted"

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stand-in for the GitHub CLI.
+echo "gh $*" >>"$CALLS"
+case "$*" in
+  *contents/preview.config.json*) [[ -n "${FAKE_CONFIG:-}" ]] && echo "$FAKE_CONFIG" ;;
+  *pulls/500*) exit 1 ;;
+  *pulls/1\ --jq*) echo open ;;
+  *pulls/2\ --jq*) echo closed ;;
+  *pulls/*) echo "$FAKE_PR" ;;
+  *comments?per_page*) echo "${FAKE_COMMENT_ID:-}" ;;
+esac
